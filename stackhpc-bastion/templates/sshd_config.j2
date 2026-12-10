@@ -1,0 +1,22 @@
+# Managed by stackhpc-bastion/access.yml.
+Match User *,!{{ bastion_admin_user }}
+    AuthorizedKeysFile {{ authorized_keys_dir }}/%u
+    AuthorizedKeysCommand none
+    TrustedUserCAKeys none
+    AuthenticationMethods publickey
+
+Match User *,!{{ bastion_shell_users | sort | join(',!') }}
+    MaxSessions 0
+    PermitTTY no
+    DisableForwarding no
+    AllowTcpForwarding local
+    AllowAgentForwarding no
+    AllowStreamLocalForwarding no
+    X11Forwarding no
+
+{% if managed_shell_users %}
+Match User {{ managed_shell_users | sort | join(',') }}
+    MaxSessions 10
+    PermitTTY yes
+    ForceCommand none
+{% endif %}

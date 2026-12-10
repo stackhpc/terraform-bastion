@@ -1,0 +1,142 @@
+---
+- name: Manage SSH access on bastion.stackhpc.com
+  hosts: bastion.stackhpc.com
+  remote_user: "{{ bastion_admin_user }}"
+  become: true
+  gather_facts: false
+  vars:
+    key_sources: "{{ query('ansible.builtin.fileglob', playbook_dir ~ '/../authorized_keys/*') | sort }}"
+    key_users: "{{ key_sources | map('basename') | list }}"
+    managed_users: "{{ key_users | reject('equalto', bastion_admin_user) | list }}"
+    managed_shell_users: "{{ bastion_shell_users | intersect(managed_users) | sort }}"
+    authorized_keys_dir: /etc/ssh/stackhpc-authorized-keys
+    sshd_drop_in: /etc/ssh/sshd_config.d/00-stackhpc-bastion.conf
+    username_pattern: '^[a-z_][a-z0-9_-]*$'
+
+  tasks:
+    - name: Require an explicit administrator and shell allowlist
+      ansible.builtin.assert:
+        that:
+          - bastion_admin_user is defined
+          - bastion_admin_user is string
+          - bastion_admin_user is match(username_pattern)
+          - bastion_shell_users is defined
+          - bastion_shell_users is sequence and bastion_shell_users is not string and bastion_shell_users is not mapping
+          - (bastion_shell_users | reject('string') | list | length) == 0
+          - (bastion_shell_users | reject('match', username_pattern) | list | length) == 0
+          - bastion_admin_user in bastion_shell_users
+          - (bastion_shell_users | difference(key_users + [bastion_admin_user]) | length) == 0
+          - (key_users | reject('match', username_pattern) | list | length) == 0
+          - managed_users | length > 0
+          - ansible_user | default(bastion_admin_user) == bastion_admin_user
+        fail_msg: Include the existing deployment login in the shell allowlist and use repo usernames for other entries.
+
+    - name: Ensure repository user accounts exist
+      ansible.builtin.user:
+        name: "{{ item }}"
+        create_home: true
+        state: present
+      loop: "{{ managed_users }}"
+
+    - name: Create the root-owned public key directory
+      ansible.builtin.file:
+        path: "{{ authorized_keys_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Install each user's authorized keys
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ authorized_keys_dir }}/{{ item | basename }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: "{{ key_sources }}"
+      when: item | basename != bastion_admin_user
+
+    - name: Validate and activate the bastion SSH policy
+      when: not ansible_check_mode
+      block:
+        - name: Install the SSH policy drop-in
+          ansible.builtin.template:
+            src: sshd_config.j2
+            dest: "{{ sshd_drop_in }}"
+            owner: root
+            group: root
+            mode: '0644'
+            backup: true
+            validate: /usr/sbin/sshd -t -f %s
+          register: sshd_policy
+
+        - name: Read the effective SSH policy for each managed login and the administrator
+          ansible.builtin.command:
+            argv:
+              - /usr/sbin/sshd
+              - -T
+              - -C
+              - "user={{ item }},host=localhost,addr=127.0.0.1"
+          loop: "{{ managed_users + [bastion_admin_user] }}"
+          register: effective_sshd
+          changed_when: false
+
+        - name: Verify the live configuration would apply the intended policy
+          ansible.builtin.assert:
+            that:
+              - item.item == bastion_admin_user or ('authorizedkeysfile ' ~ authorized_keys_dir ~ '/%u') in item.stdout_lines
+              - item.item == bastion_admin_user or 'authorizedkeyscommand none' in item.stdout_lines
+              - item.item == bastion_admin_user or 'trustedusercakeys none' in item.stdout_lines
+              - item.item == bastion_admin_user or 'authenticationmethods publickey' in item.stdout_lines
+              - "'maxsessions 0' in item.stdout_lines if item.item not in bastion_shell_users else 'maxsessions 0' not in item.stdout_lines"
+              - "'permittty yes' in item.stdout_lines and 'forcecommand none' in item.stdout_lines if item.item in bastion_shell_users else true"
+              - "'allowtcpforwarding local' in item.stdout_lines and 'disableforwarding no' in item.stdout_lines and 'permitopen none' not in item.stdout_lines if item.item not in bastion_shell_users else true"
+            fail_msg: "The installed sshd configuration conflicts with the requested access policy for {{ item.item }}."
+            quiet: true
+          loop: "{{ effective_sshd.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+        - name: Reload OpenSSH with the validated policy
+          ansible.builtin.service:
+            name: ssh
+            state: reloaded
+          when: sshd_policy.changed
+
+      rescue:
+        - name: Restore the previous SSH policy if it existed
+          ansible.builtin.copy:
+            src: "{{ sshd_policy.backup_file }}"
+            dest: "{{ sshd_drop_in }}"
+            remote_src: true
+            mode: '0644'
+          when: sshd_policy.backup_file is defined
+
+        - name: Remove the failed drop-in on an initial deployment
+          ansible.builtin.file:
+            path: "{{ sshd_drop_in }}"
+            state: absent
+          when: sshd_policy.changed | default(false) and sshd_policy.backup_file is not defined
+
+        - name: Stop the deployment
+          ansible.builtin.fail:
+            msg: "SSH policy activation failed at '{{ ansible_failed_task.name }}'. The previous SSH configuration was retained."
+
+    - name: Give allowlisted repository users a normal login shell
+      ansible.builtin.user:
+        name: "{{ item }}"
+        shell: /bin/bash
+      loop: "{{ managed_shell_users }}"
+
+    - name: Find installed repository key files
+      ansible.builtin.find:
+        paths: "{{ authorized_keys_dir }}"
+        file_type: file
+      register: installed_key_files
+
+    - name: Revoke keys for users removed from the repository
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ installed_key_files.files | map(attribute='path') | list }}"
+      when: (item | basename) not in managed_users
